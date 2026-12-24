@@ -67,7 +67,7 @@ class Cluster:
     def __enter__(self) -> "Cluster":
         self.data = Path(tempfile.mkdtemp(prefix="indextax-"))
         # A socket path may have about 100 bytes, and TMPDIR can be longer than that.
-        self.socket = Path(tempfile.mkdtemp(prefix="indextax-", dir="/tmp"))
+        self.socket = Path(tempfile.mkdtemp(prefix=f"indextax-{os.getpid()}-", dir="/tmp"))
         # PGHOST, PGSERVICE and the rest would send psql or pgbench to a real database.
         self.env = {name: value for name, value in os.environ.items() if not name.startswith("PG")}
         self.env |= {"PGHOST": str(self.socket), "PGPORT": "5432", "PGUSER": "postgres"}

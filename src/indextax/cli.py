@@ -138,17 +138,16 @@ def shared_blockers(lab: Lab, table: str, singles: list[Row], removable: list[st
     now, best = hot_share(lab.measure(), table), hot_share(lab.measure(removable), table)
     if now is None or best is None:
         return []
-    explained = sum(max(0.0, row["hot_without"] - now) for row in singles)
+    gain = {row["indexes"][0]: max(0.0, row["hot_without"] - now) for row in singles}
     # shortcut: a shared effect below 5 points of HOT updates is ignored, lower this if one is missed
-    if len(singles) < 2 or best - now - explained < 0.05:
+    if len(singles) < 2 or best - now - sum(gain.values()) < 0.05:
         return []
-    # An index blocks HOT if it still does so as the only removable index left.
-    alone = {
-        i: hot_share(lab.measure(set(removable) - {i}), table) or 0.0
-        for row in singles
-        for i in row["indexes"]
-    }
-    blockers = [index for index, share in alone.items() if best - share >= 0.05]
+    blockers = []
+    for index in gain:
+        # An index blocks HOT if it still does so as the only removable index left.
+        blocked = best - (hot_share(lab.measure(set(removable) - {index}), table) or 0.0)
+        if blocked - gain[index] >= 0.05:  # else its own row shows all of it
+            blockers.append(index)
     return blockers if len(blockers) > 1 else []
 
 

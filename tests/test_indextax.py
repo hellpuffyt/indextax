@@ -23,24 +23,30 @@ def command(*arguments):
     return [sys.executable, "-m", "indextax", *map(str, arguments)]
 
 
+def assert_nothing_left(process, temporary):
+    assert list(temporary.iterdir()) == []
+    assert list(Path("/tmp").glob(f"indextax-{process.pid}-*")) == []
+
+
 def run(directory, setup, workload, *options, **environment):
     """Run indextax and check that it left nothing behind."""
     (directory / "setup.sql").write_text(setup)
     (directory / "work.sql").write_text(workload)
     temporary = directory / "tmp"
     temporary.mkdir(exist_ok=True)
-    done = subprocess.run(
+    process = subprocess.Popen(
         command(
-            *(directory / name for name in ("setup.sql", "work.sql")), "--transactions", 1500, "--runs", 2
-        )
-        + list(map(str, options)),
+            "--transactions", 1500, "--runs", 2, directory / "setup.sql", directory / "work.sql", *options
+        ),
         env=os.environ | {"TMPDIR": str(temporary)} | environment,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
     )
-    assert list(temporary.iterdir()) == []
-    assert "Traceback" not in done.stderr, done.stderr
-    return done
+    out, err = process.communicate()
+    assert "Traceback" not in err, err
+    assert_nothing_left(process, temporary)
+    return subprocess.CompletedProcess(process.args, process.returncode, out, err)
 
 
 def measure(*arguments, **environment):
@@ -67,6 +73,16 @@ def test_indexes_that_share_no_column_can_block_together(tmp_path):
     work = "\\set id random(1, 5000)\nupdate t set a = a + 1, b = b + 1 where id = :id;"
     report, _ = measure(tmp_path, setup, work)
     assert [group["indexes"] for group in report["shared_hot_blockers"]] == [["t_a_idx", "t_b_idx"]]
+
+
+def test_a_blocker_whose_cost_is_visible_is_not_in_the_group(tmp_path):
+    setup = TABLE + "create index alone on t (a); create index one on t (b); create index two on t (b, id);"
+    second = tmp_path / "second.sql"
+    second.write_text("\\set id random(1, 5000)\nupdate t set b = b + 1 where id = :id;")
+    work = "\\set id random(1, 5000)\nupdate t set a = a + 1 where id = :id;"
+    report, single = measure(tmp_path, setup, work, f"{second}@3")
+    assert single["alone"]["hot_without"] == pytest.approx(0.25, abs=0.05)  # weight 1 of 4
+    assert [group["indexes"] for group in report["shared_hot_blockers"]] == [["one", "two"]]
 
 
 def test_a_single_blocker_costs_more_than_its_own_writes(tmp_path):
@@ -126,7 +142,7 @@ def test_kinds_of_indexes_with_a_known_answer(tmp_path):
     )
     report, single = measure(tmp_path, setup, work + "commit;")
     assert set(single) == {"brin_v", "expr_v", '"Odd; name"', "parts_v"}
-    # BRIN does not block HOT updates. The rest did not fit: a page holds at most 291 versions of narrow rows.
+    # BRIN does not block HOT updates. The share is the same without it.
     assert single["brin_v"]["hot_with"] > 0.5
     assert single["brin_v"]["hot_without"] == pytest.approx(single["brin_v"]["hot_with"], abs=0.02)
     assert single["brin_v"]["wal_bytes"] < 0.2 * single["expr_v"]["wal_bytes"]
@@ -206,6 +222,6 @@ def test_stopping_it_stops_the_server(tmp_path, number):
     process.send_signal(number)
     process.communicate(timeout=30)
     assert process.returncode == 128 + number
-    assert list(tmp_path.iterdir()) == []
+    assert_nothing_left(process, tmp_path)
     with pytest.raises(ProcessLookupError):
         os.kill(server, 0)

@@ -43,27 +43,33 @@ to be found.
   (223 and 210). The check now drops the index at the same moment as indextax. The limit is documented.
 - A planted fault showed that a test was wrong. "The server keeps running" was not noticed, because the test had
   read the process ID of the short-lived server that `initdb` starts. It now waits for the real one.
+- The first group finder put every blocking index into the group, also one whose cost its own row already showed.
+  A table with one such index and a hidden pair reported all three. Now an index has to block more than its
+  own removal explains.
+- The check for left-over sockets first looked at all of `/tmp`. Two test runs at the same time then failed each
+  other. The directory name now has the process ID.
 - `PGHOST` and `PGSERVICE` in the environment would have sent `psql` to another server. All `PG*` variables are
   removed, and a test sets hostile ones.
 
 ## 5. Results
 
-macOS 27 on Apple silicon, Python 3.12, 24 December 2026:
+macOS 27 on Apple silicon, Python 3.12, 24 December 2026. The computer was busy with other work, so the times
+say little:
 
 ```text
-PostgreSQL 18.6    12 passed in 44.49s
-PostgreSQL 17.11   12 passed in 42.53s
+PostgreSQL 18.6    13 passed in 99.29s
+PostgreSQL 17.11   13 passed in 81.12s
 ```
 
-Linux 6.8 on arm64, containers, Python 3.12:
+Linux 6.8 on arm64, containers, ordinary user, Python 3.12:
 
 ```text
-PostgreSQL 18, Debian 13          12 passed in 29.06s
-PostgreSQL 16.15, Alpine 3.24     12 passed in 38.23s
+PostgreSQL 18.7, Debian 13        13 passed in 87.48s
+PostgreSQL 16.15, Alpine 3.24     13 passed in 65.85s
 ```
 
-`python tools/faults.py`, all 12 noticed. Faults 2 and 6 make indextax itself stop with an error, the others give
-a wrong result that a test compares:
+`python tools/faults.py`, all 14 noticed. Faults 2 and 6 make indextax itself stop with an error. The others
+give a wrong result or leave something behind, and a test notices that:
 
 ```text
  1 caught  an index is never removed
@@ -77,7 +83,9 @@ a wrong result that a test compares:
  9 caught  connection settings leak in
 10 caught  the server keeps running
 11 caught  the data stays on disk
-12 caught  SQL errors are ignored
+12 caught  the socket directory stays
+13 caught  visible blockers join the group
+14 caught  SQL errors are ignored
 ```
 
 Test coverage was not measured. The workflow in `.github/workflows` has not run yet.

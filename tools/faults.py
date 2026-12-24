@@ -1,6 +1,9 @@
 """Break indextax on purpose, one fault at a time, and check that the tests notice.
 
 python tools/faults.py [NUMBER]
+
+Fault 10 leaves a temporary server running, which stops by itself within a minute or so because its files are
+gone. Fault 12 leaves an empty directory in /tmp.
 """
 
 import os
@@ -56,10 +59,18 @@ FAULTS = [
     (
         "the data stays on disk",
         "postgres.py",
-        "shutil.rmtree(self.data",
-        "print(self.data",
+        "shutil.rmtree(self.data, ignore_errors=True)",
+        "pass",
         "missing or text",
     ),
+    (
+        "the socket directory stays",
+        "postgres.py",
+        "shutil.rmtree(self.socket, ignore_errors=True)",
+        "pass",
+        "text",
+    ),
+    ("visible blockers join the group", "cli.py", "blocked - gain[index]", "blocked", "visible"),
     ("SQL errors are ignored", "postgres.py", "if done.returncode:", "if False:", "mistakes"),
 ]
 

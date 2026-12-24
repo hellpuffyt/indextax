@@ -18,8 +18,9 @@ blocks HOT updates, so both look cheap. Remove both, and the other two indexes s
 ## Install
 
 You need macOS or Linux, Python 3.10 or later, and the programs of a Postgres 16, 17 or 18 server
-(`brew install postgresql@18` or `apt install postgresql`). There are no other dependencies. The package is
-not on PyPI.
+(`brew install postgresql@18` or `apt install postgresql`), with the `pg_walinspect` extension. Some Linux
+systems have it in a separate `contrib` package. There are no other dependencies.
+The package is not on PyPI.
 
 ```sh
 git clone https://github.com/hellpuffyt/indextax.git
@@ -86,7 +87,8 @@ The exit code is 0 after a report and 2 if something is wrong with the input.
    workload with one client, and reads the WAL position and the update counters. Run 1 has the same random
    numbers for every index.
 4. If removing all indexes brings back more HOT updates than the single removals explain, it tests each index
-   as the only one left. Those that still block HOT updates are then removed together.
+   as the only one left. Those that block more HOT updates than their own removal showed are then removed
+   together.
 
 Primary keys, unique indexes, exclusion constraints and replica identities are listed but not removed, because
 they enforce something. A partitioned index counts as one.
@@ -128,7 +130,7 @@ would make this cost smaller. They are not in a release.
 
 The tests run the real program with a real Postgres. They compare a result with a separate measurement in plain
 SQL, use index types with a known answer, and stop the program in the middle to see that no server stays behind.
-`tools/faults.py` puts 12 faults into the program, one at a time, and checks that the tests fail.
+`tools/faults.py` puts 14 faults into the program, one at a time, and checks that the tests fail.
 
 ```sh
 pip install -e '.[dev]'
