@@ -1,6 +1,6 @@
 # indextax
 
-Every Postgres index slows down writes, and nothing tells you how much each of yours costs.
+Every Postgres index slows down writes, and its real cost can hide behind another index.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/orders-dark.png">
@@ -62,10 +62,10 @@ of the two indexes changed to BRIN, the whole cost sits on the other:
 | Column | Meaning |
 |---|---|
 | WAL saved | Bytes of write-ahead log per transaction that are no longer written without this index, and the share of the total. This is what goes to disk, replicas and backups. |
-| +/- | Half the distance between the lowest and highest run. Each run has other random rows. |
+| seed spread | Difference between the highest and the lowest run. Each run has other random rows. It is not an error margin: another history of the table or another number of transactions can change the result more. |
 | page images | The part of the saving that is copies of whole pages. It depends on how often you have a checkpoint, see [Limits](#what-it-does-not-do). |
 | HOT updates | Share of updates of this table that touched no index, before and after. |
-| read | Whether the workload you gave it used the index. It says nothing about your other queries. |
+| read here | Whether the workload you gave it used the index. It says nothing about your other queries. |
 
 | Option | Meaning |
 |---|---|
@@ -80,30 +80,35 @@ The exit code is 0 after a report and 2 if something is wrong with the input.
 ## How it works
 
 1. It starts a Postgres server of its own in a temporary directory, without a network port, and deletes it at
-   the end. There is no option to connect to another server, and it ignores `PGHOST` and similar settings.
+   the end. It has no option to connect to another server, and it ignores `PGHOST`, saved services and saved
+   passwords. Your files run as you, though: `\connect` with a full address or `\!` in one of them can reach
+   other servers. Use only files that you trust.
 2. It loads your first file, runs the workload once so that the pages are no longer freshly packed, and
    vacuums. This database is the template.
-3. For each index and each run it copies the template, drops the index, makes a checkpoint, replays the
-   workload with one client, and reads the WAL position and the update counters. Run 1 has the same random
+3. For each index and each run it copies the template, drops the index, vacuums, makes a checkpoint, replays the
+   workload with one client, merges the pending lists of GIN indexes, and reads the WAL position and the update
+   counters. Run 1 has the same random
    numbers for every index.
 4. If removing all indexes brings back more HOT updates than the single removals explain, it tests each index
    as the only one left. Those that block more HOT updates than their own removal showed are then removed
    together.
 
 Primary keys, unique indexes, exclusion constraints and replica identities are listed but not removed, because
-they enforce something. A partitioned index counts as one.
+they enforce something. If one of them keeps blocking HOT updates, the report says so. A partitioned index
+counts as one.
 
 ## What it does not do
 
 - **It does not tell you to drop an index.** A slow query can cost more than the WAL. Look at
-  `pg_stat_user_indexes` in production first.
+  `pg_stat_user_indexes` on every server first, replicas too. The report names indexes that support a foreign key,
+  because a delete in the other table needs them.
 - **It does not predict production.** The result holds for the data and writes that you give it.
 - **It does not measure time.** The server runs without `fsync` and with one client, so times would mislead.
 - **Page images depend on checkpoints.** After a checkpoint, the first change to a page logs the whole page.
   Each run starts with one checkpoint, so a short run has too many images per transaction. Choose
   `--transactions` close to the number that you have between two checkpoints.
-- **One index removal can slow the replay.** If the workload finds its rows with that index, each transaction
-  then reads the whole table.
+- **There is no time limit.** If the workload finds its rows with an index, then without it each transaction
+  reads the whole table, and the replay can take very long.
 - Autovacuum is off during a run, and there are no concurrent or long transactions. In production these can
   prevent HOT updates too.
 
@@ -116,7 +121,7 @@ Checked on 24 December 2026.
 | | What it gives you | Your workload | Per index | Counts lost HOT updates |
 |---|---|---|---|---|
 | **indextax** | measured WAL | yes | yes, and groups | yes |
-| [pganalyze Index Write Overhead](https://pganalyze.com/docs/indexing-engine/index-write-overhead) | estimate: index entry size / row size | not needed | yes | not in the formula |
+| [pganalyze Index Write Overhead](https://pganalyze.com/docs/indexing-engine/index-write-overhead) | estimate: index entry size / row size * partial index selectivity | not needed | yes | not in the formula |
 | [pg_walinspect](https://www.postgresql.org/docs/current/pgwalinspect.html) | measured WAL written to an index, on your real server | yes | yes | no |
 | [postgresql_benchmarking_overindexing](https://github.com/psvampa/postgresql_benchmarking_overindexing) | benchmark of unused indexes | its own schema | no | no |
 | [HypoPG](https://github.com/HypoPG/hypopg) | whether a query would use an index | reads only | yes | no |
@@ -130,7 +135,7 @@ would make this cost smaller. They are not in a release.
 
 The tests run the real program with a real Postgres. They compare a result with a separate measurement in plain
 SQL, use index types with a known answer, and stop the program in the middle to see that no server stays behind.
-`tools/faults.py` puts 14 faults into the program, one at a time, and checks that the tests fail.
+`tools/faults.py` puts 25 faults into the program, one at a time, and checks that the tests fail.
 
 ```sh
 pip install -e '.[dev]'

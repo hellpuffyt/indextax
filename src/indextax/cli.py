@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from indextax import __version__
-from indextax.postgres import Cluster, Failed, find_binaries
+from indextax.postgres import STOPPING, Cluster, Failed, find_binaries
 
 Row = dict[str, Any]
 
@@ -28,7 +28,11 @@ select coalesce(json_agg(x order by "table", index), '[]') from (
     case when i.indisprimary then 'primary key'
          when i.indisunique then 'unique'
          when i.indisexclusion then 'exclusion constraint'
-         when i.indisreplident then 'replica identity' end as required
+         when i.indisreplident then 'replica identity' end as required,
+    (select coalesce(json_agg(json_build_object('name', conname, 'references', confrelid::regclass::text)
+       order by conname), '[]') from pg_constraint
+     where contype = 'f' and conparentid = 0 and conrelid = i.indrelid and i.indkey[0] = any(conkey)
+    ) as foreign_keys
   from pg_index i join pg_class c on c.oid = i.indexrelid
   where not c.relispartition and c.relnamespace not in
     (select oid from pg_namespace where nspname like 'pg\\_%' or nspname = 'information_schema')
@@ -38,7 +42,8 @@ TABLES = f"""{TREE}
 select coalesce(json_object_agg(name, counts), '{{}}') from (
   select root::regclass::text as name, json_build_object(
     'writes', sum(n_tup_ins + n_tup_upd + n_tup_del),
-    'updates', sum(n_tup_upd), 'hot', sum(n_tup_hot_upd)) as counts
+    'updates', sum(n_tup_upd), 'hot', sum(n_tup_hot_upd),
+    'moved', sum(n_tup_newpage_upd)) as counts
   from tree join pg_stat_user_tables on relid = member group by root
 ) x"""
 
@@ -55,6 +60,20 @@ select coalesce(json_object_agg(name, counts), '{{}}') from (
   from tree join pg_class c on c.oid = member and c.relkind in ('i', 'I') group by root
 ) x"""
 
+# New entries of a GIN index wait in a list. Autovacuum, which is off here, would merge them later.
+MERGE_GIN = """
+select gin_clean_pending_list(c.oid) from pg_class c join pg_am a on a.oid = c.relam
+where a.amname = 'gin' and c.relkind = 'i'"""
+
+
+def printable(text: str) -> str:
+    """Names come from the setup file: a control character in one must not reach the terminal."""
+    return "".join(c if c.isprintable() or c == "\n" else f"\\x{ord(c):02x}" for c in text)
+
+
+def name(text: str) -> str:
+    return printable(text).replace("\n", "\\n")
+
 
 class Lab:
     def __init__(self, cluster: Cluster, workload: list[str], transactions: int, runs: int) -> None:
@@ -65,6 +84,10 @@ class Lab:
     def prepare(self, setup: str) -> list[Row]:
         self.cluster.sql("create database base")
         self.cluster.load(setup, "base")
+        if self.cluster.sql("select count(*) from pg_stat_user_tables", "base") == "0":
+            raise Failed(
+                "The setup file created no table. A \\connect line, as pg_dump -C writes, sends it elsewhere."
+            )
         self.cluster.sql("create extension if not exists pg_walinspect", "base")
         # Freshly loaded pages are full, which hides HOT updates. Age the tables once, for all variants.
         self.cluster.replay(self.workload, "base", self.transactions, seed=0)
@@ -77,7 +100,7 @@ class Lab:
         key = frozenset(dropped)
         if key not in self.done:
             what = "without " + ", ".join(sorted(key)) if key else "with every index"
-            print(f"replaying {what}", file=sys.stderr)
+            print(f"replaying {name(what)}", file=sys.stderr)
             self.done[key] = [self.once(key, seed) for seed in range(1, self.runs + 1)]
         return self.done[key]
 
@@ -86,8 +109,11 @@ class Lab:
         sql("create database variant template base")
         if dropped:
             sql(f"drop index {', '.join(sorted(dropped))}", "variant")
+        # DROP INDEX changes catalog pages. Without this, the workload would pay for their page images.
+        sql("vacuum (freeze)", "variant")
         start = sql("checkpoint; select pg_current_wal_insert_lsn()", "variant")
         self.cluster.replay(self.workload, "variant", self.transactions, seed)
+        sql(MERGE_GIN, "variant")
         end = sql("select pg_current_wal_insert_lsn()")
         sql("select pg_logical_emit_message(true, 'indextax', '')")  # its commit flushes everything before it
         wal, images = sql(
@@ -151,6 +177,17 @@ def shared_blockers(lab: Lab, table: str, singles: list[Row], removable: list[st
     return blockers if len(blockers) > 1 else []
 
 
+def still_blocked(lab: Lab, table: str, removable: list[str], kept: list[str]) -> Row | None:
+    """Whether an index that indextax does not remove blocks HOT updates, even with all others gone."""
+    counts = [run["tables"][table] for run in lab.measure(removable)]
+    updates = sum(count["updates"] for count in counts)
+    # An update that stays on its page and is not HOT was blocked by an index, not by a lack of space.
+    blocked = sum(count["updates"] - count["moved"] - count["hot"] for count in counts)
+    if not kept or not updates or blocked / updates < 0.05:
+        return None
+    return {"table": table, "share_of_updates": blocked / updates, "indexes": kept}
+
+
 def study(lab: Lab, setup: str) -> Row:
     found = lab.prepare(setup)
     baseline = lab.measure()
@@ -166,11 +203,17 @@ def study(lab: Lab, setup: str) -> Row:
             removable.append(index)
     names = [index["index"] for index in removable]
     singles = [compare(lab, [index["index"]], index["table"]) for index in removable]
-    groups = []
+    for row, index in zip(singles, removable, strict=True):
+        row["foreign_keys"] = index["foreign_keys"]
+    groups, blocked = [], []
     for table in sorted({index["table"] for index in removable}):
         blockers = shared_blockers(lab, table, [row for row in singles if row["table"] == table], names)
         if blockers:
             groups.append(compare(lab, blockers, table))
+        kept = [index["index"] for index in skipped if index["table"] == table]
+        rest = still_blocked(lab, table, names, kept)
+        if rest:
+            blocked.append(rest)
     return {
         "transactions": lab.transactions,
         "runs": lab.runs,
@@ -180,6 +223,7 @@ def study(lab: Lab, setup: str) -> Row:
         },
         "indexes": sorted(singles, key=lambda row: -row["wal_bytes"]),
         "shared_hot_blockers": groups,
+        "still_blocked": blocked,
         "all_removed": compare(lab, names, None) if len(names) > 1 else None,
         "not_measured": skipped,
     }
@@ -194,44 +238,66 @@ def render(report: Row, paint: Callable[[str, str], str]) -> str:
         f"{report['baseline']['page_image_bytes']:,.0f} of them page images",
         "",
     ]
-    table = [("without", "WAL saved", "", "+/-", "page images", "HOT updates", "read")]
+    table = [("without", "WAL saved", "", "seed spread", "page images", "HOT updates", "read here")]
     colors = ["2"]
     rows = [(row["indexes"], row, "") for row in report["indexes"]]
     rows += [(row["indexes"], row, "33;1") for row in report["shared_hot_blockers"]]
     if report["all_removed"]:
         rows.append(([f"all {len(report['indexes'])} of them"], report["all_removed"], ""))
     for labels, row, color in rows:
-        *above, last = [labels[0], *(f"+ {label}" for label in labels[1:])]
+        *above, last = [name(labels[0]), *(f"+ {name(label)}" for label in labels[1:])]
         hot = "-" if row["hot_with"] is None else f"{row['hot_with']:.0%} -> {row['hot_without']:.0%}"
-        table += [(label, *[""] * 6) for label in above]
+        table += [(label, "", "", "", "", "", "") for label in above]
         table.append((
             last,
             f"{row['wal_bytes']:,.0f} B",
             f"{row['wal_bytes'] / base:.0%}",
-            f"{(row['wal_bytes_max'] - row['wal_bytes_min']) / 2:,.0f}",
+            f"{row['wal_bytes_max'] - row['wal_bytes_min']:,.0f} B" if report["runs"] > 1 else "-",
             f"{row['page_image_bytes']:,.0f} B",
             hot,
             "yes" if row["read_by_workload"] else "no",
         ))  # fmt: skip
         colors += [color] * len(labels)
     widths = [max(map(len, column)) for column in zip(*table, strict=True)]
-    for (name, *cells), color in zip(table, colors, strict=True):
+    for (label, *cells), color in zip(table, colors, strict=True):
         numbers = [cell.rjust(width) for cell, width in zip(cells, widths[1:], strict=True)]
-        lines.append(paint("  ".join([name.ljust(widths[0]), *numbers]).rstrip(), color))
+        lines.append(paint("  ".join([label.ljust(widths[0]), *numbers]).rstrip(), color))
     for group in report["shared_hot_blockers"]:
         apart = sum(row["wal_bytes"] for row in report["indexes"] if row["indexes"][0] in group["indexes"])
         lines += [
             "",
             paint(
-                f"Each of these {len(group['indexes'])} indexes on {group['table']} blocks HOT updates, "
-                "so removing only one hides the cost:",
+                f"Each of these {len(group['indexes'])} indexes on {name(group['table'])} blocks HOT "
+                "updates, so removing only one hides the cost:",
                 "33;1",
             ),
             f"one at a time they save {apart:,.0f} B in total, together {group['wal_bytes']:,.0f} B.",
         ]
     if report["not_measured"]:
         lines += ["", "Not measured:"]
-        lines += [f"  {row['index']}: {row['reason']}" for row in report["not_measured"]]
+        lines += [f"  {name(row['index'])}: {row['reason']}" for row in report["not_measured"]]
+    warnings = [
+        f"{name(row['indexes'][0])} supports foreign key {name(key['name'])}. Without it, a delete in "
+        f"{name(key['references'])} may have to read all of {name(row['table'])}."
+        for row in report["indexes"]
+        for key in row["foreign_keys"]
+    ]
+    warnings += [
+        f"{row['share_of_updates']:.0%} of the updates of {name(row['table'])} stay blocked whatever you "
+        f"remove, by an index that enforces something: {', '.join(map(name, row['indexes']))}."
+        for row in report["still_blocked"]
+    ]
+    images = report["baseline"]["page_image_bytes"] / base
+    if images > 0.5:
+        warnings.append(
+            f"Page images are {images:.0%} of the WAL. That share depends on --transactions: use about as "
+            "many as your server has between two checkpoints."
+        )
+    lines += ["", *(paint(f"! {text}", "33;1") for text in warnings)]
+    lines += [
+        'This is not advice to drop an index. "read here" is only about the workload you gave.',
+        "First check idx_scan in pg_stat_user_indexes on every server, replicas too.",
+    ]
     return "\n".join(lines)
 
 
@@ -246,7 +312,8 @@ def parse(arguments: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="indextax",
         description="Measures what each Postgres index costs your writes, by removing it and replaying them. "
-        "Works in a temporary server of its own and never connects to a database of yours.",
+        "Works in a temporary server of its own and has no option to connect to another. "
+        "Your files run as you, so use only files that you trust.",
     )
     parser.add_argument("setup", help="SQL file that creates the tables, the indexes and realistic data")
     parser.add_argument(
@@ -262,21 +329,26 @@ def parse(arguments: list[str] | None) -> argparse.Namespace:
 
 def main(arguments: list[str] | None = None) -> None:
     options = parse(arguments)
-    for name in (signal.SIGTERM, signal.SIGHUP):
-        if signal.getsignal(name) != signal.SIG_IGN:  # nohup
-            signal.signal(name, lambda number, _: sys.exit(128 + number))  # so that the server is stopped
+    for stop in STOPPING:
+        if stop != signal.SIGINT and signal.getsignal(stop) != signal.SIG_IGN:  # nohup
+            signal.signal(stop, lambda number, _: sys.exit(128 + number))  # so that the server is stopped
     try:
         with Cluster(find_binaries(options.pg_bin)) as cluster:
             report = study(Lab(cluster, options.workload, options.transactions, options.runs), options.setup)
             report["postgres"] = cluster.sql("show server_version").split()[0]
     except Failed as problem:
-        print(f"indextax: {problem}", file=sys.stderr)
+        print(f"indextax: {printable(str(problem))}", file=sys.stderr)
         sys.exit(2)
     except KeyboardInterrupt:
         sys.exit(130)
     color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
-    print(
+    text = (
         json.dumps(report, indent=2)
         if options.json
-        else render(report, lambda text, code: f"\x1b[{code}m{text}\x1b[0m" if color and code else text)
+        else render(report, lambda line, code: f"\x1b[{code}m{line}\x1b[0m" if color and code else line)
     )
+    try:
+        print(text, flush=True)
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())  # or Python complains at exit
+        sys.exit(1)

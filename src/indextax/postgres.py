@@ -5,15 +5,18 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from glob import glob
 from pathlib import Path
 from typing import Any
 
 # pg_get_wal_block_info, which tells which index a WAL record belongs to, is new in 16.
 OLDEST = 16
-STOPPING = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+STOPPING = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 TOOLS = ("initdb", "pg_ctl", "postgres", "psql", "pgbench")
 PLACES = ("/usr/lib/postgresql/*/bin", "/usr/pgsql-*/bin", "/opt/homebrew/opt/postgresql@*/bin",
           "/usr/local/opt/postgresql@*/bin", "/usr/local/pgsql/bin")  # fmt: skip
@@ -58,57 +61,73 @@ def find_binaries(given: str | None) -> Path:
     return best
 
 
+@contextmanager
+def deferred() -> Iterator[None]:
+    """Let signals wait until the block is done: a half-started server cannot be stopped cleanly."""
+    arrived: list[int] = []
+    handlers = {name: signal.signal(name, lambda number, _: arrived.append(number)) for name in STOPPING}
+    try:
+        yield
+    finally:
+        for name, handler in handlers.items():
+            signal.signal(name, handler)
+        if arrived:
+            signal.raise_signal(arrived[0])
+
+
 class Cluster:
-    """Started on entry, stopped and deleted on exit. It never connects to any other server."""
+    """Started on entry, stopped and deleted on exit. It opens no connection to another."""
 
     def __init__(self, binaries: Path) -> None:
         self.binaries = binaries
+        self.folders: list[Path] = []
 
     def __enter__(self) -> "Cluster":
-        self.data = Path(tempfile.mkdtemp(prefix="indextax-"))
-        # A socket path may have about 100 bytes, and TMPDIR can be longer than that.
-        self.socket = Path(tempfile.mkdtemp(prefix=f"indextax-{os.getpid()}-", dir="/tmp"))
-        # PGHOST, PGSERVICE and the rest would send psql or pgbench to a real database.
-        self.env = {name: value for name, value in os.environ.items() if not name.startswith("PG")}
-        self.env |= {"PGHOST": str(self.socket), "PGPORT": "5432", "PGUSER": "postgres"}
-        options = " ".join(f"-c {name}={value}" for name, value in SETTINGS.items())
-        options += f" -k {self.socket} -p 5432"
-        data = ["-D", self.data / "pg"]
         try:
-            self.run(
-                "initdb", *data, "-U", "postgres", "-A", "trust", "-E", "UTF8", "--locale=C", "--no-sync"
-            )
-            self.run("pg_ctl", *data, "-l", self.data / "log", "-w", "-o", options, "start")
+            with deferred():
+                self.start()
         except BaseException:
             self.__exit__()
             raise
         return self
 
+    def start(self) -> None:
+        self.folders.append(Path(tempfile.mkdtemp(prefix="indextax-")))
+        # A socket path may have about 100 bytes, and TMPDIR can be longer than that.
+        self.folders.append(Path(tempfile.mkdtemp(prefix=f"indextax-{os.getpid()}-", dir="/tmp")))
+        folder, socket = self.folders
+        # PGHOST, PGSERVICE and the rest would send psql or pgbench to a real database.
+        self.env = {name: value for name, value in os.environ.items() if not name.startswith("PG")}
+        self.env |= {"PGHOST": str(socket), "PGPORT": "5432", "PGUSER": "postgres"}
+        # Files that do not exist, so that a service name or saved password in a setup file finds nothing.
+        self.env |= {"PGSERVICEFILE": str(folder / "none"), "PGPASSFILE": str(folder / "none")}
+        options = " ".join(f"-c {name}={value}" for name, value in SETTINGS.items())
+        options += f" -k {socket} -p 5432"
+        data = ["-D", folder / "pg"]
+        self.run("initdb", *data, "-U", "postgres", "-A", "trust", "-E", "UTF8", "--locale=C", "--no-sync")
+        self.run("pg_ctl", *data, "-l", folder / "log", "-w", "-o", options, "start")
+
     def __exit__(self, *_: object) -> None:
-        # A second Ctrl-C must not leave a server behind.
-        handlers = {name: signal.signal(name, signal.SIG_IGN) for name in STOPPING}
-        if (self.data / "pg" / "postmaster.pid").exists():
-            stop = [
-                str(self.binaries / "pg_ctl"),
-                "-D",
-                str(self.data / "pg"),
-                "-m",
-                "immediate",
-                "-w",
-                "stop",
-            ]
-            subprocess.run(stop, env=self.env, stdout=subprocess.DEVNULL, start_new_session=True)
-        shutil.rmtree(self.data, ignore_errors=True)
-        shutil.rmtree(self.socket, ignore_errors=True)
-        for name, handler in handlers.items():
-            signal.signal(name, handler)
+        with deferred():  # a second Ctrl-C must not leave a server behind
+            for folder in self.folders:
+                if (folder / "pg" / "postmaster.pid").exists():
+                    stop = [str(self.binaries / "pg_ctl"), "-D", str(folder / "pg"), "-m", "immediate", "-w"]
+                    subprocess.run(
+                        [*stop, "stop"], env=self.env, stdout=subprocess.DEVNULL, start_new_session=True
+                    )
+                shutil.rmtree(folder, ignore_errors=True)
+                if folder.exists():
+                    print(f"indextax: could not delete {folder}", file=sys.stderr)
 
     def run(self, tool: str, *arguments: object, stdin: str | None = None) -> str:
         # Output goes to files: the server inherits them, and a pipe would never reach its end.
         with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
             command = [str(self.binaries / tool), *map(str, arguments)]
             source: dict[str, Any] = {"stdin": subprocess.DEVNULL} if stdin is None else {"input": stdin}
-            done = subprocess.run(command, env=self.env, text=True, stdout=out, stderr=err, **source)
+            # In a session of its own, so that Ctrl-C reaches only us and the clean-up has one order.
+            done = subprocess.run(
+                command, env=self.env, text=True, stdout=out, stderr=err, start_new_session=True, **source
+            )
             out.seek(0)
             err.seek(0)
             if done.returncode:

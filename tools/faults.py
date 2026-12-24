@@ -2,8 +2,7 @@
 
 python tools/faults.py [NUMBER]
 
-Fault 10 leaves a temporary server running, which stops by itself within a minute or so because its files are
-gone. Fault 12 leaves an empty directory in /tmp.
+The fault "the socket directory stays" leaves empty directories in /tmp.
 """
 
 import os
@@ -52,25 +51,54 @@ FAULTS = [
     (
         "the server keeps running",
         "postgres.py",
-        ".exists():\n            s",
-        ".exists() * 0:\n            s",
+        '"postmaster.pid").exists()',
+        '"postmaster.pid").exists() * 0',
         "stopping",
     ),
     (
         "the data stays on disk",
         "postgres.py",
-        "shutil.rmtree(self.data, ignore_errors=True)",
-        "pass",
-        "missing or text",
+        "shutil.rmtree(folder, ignore_errors=True)",
+        "'-' in folder.name[9:] and shutil.rmtree(folder)",
+        "mistakes",
     ),
     (
         "the socket directory stays",
         "postgres.py",
-        "shutil.rmtree(self.socket, ignore_errors=True)",
-        "pass",
-        "text",
+        "shutil.rmtree(folder, ignore_errors=True)",
+        "'-' in folder.name[9:] or shutil.rmtree(folder)",
+        "mistakes",
     ),
     ("visible blockers join the group", "cli.py", "blocked - gain[index]", "blocked", "visible"),
+    ("removing an index is charged to it", "cli.py", 'sql("vacuum (freeze)", "variant")', "", "short_run"),
+    ("GIN pending lists stay", "cli.py", 'sql(MERGE_GIN, "variant")', "", "gin"),
+    ("small groups are missed", "cli.py", "sum(gain.values()) < 0.05", "sum(gain.values()) < 0.5", "visible"),
+    ("page images are wrong", "cli.py", "sum(fpi_size)", "count(fpi_size)", "single_blocker"),
+    ("every index is read", "cli.py", 'any(r["own"][i]["scans"] for', "any(True for", "warns"),
+    ("kept blockers are not named", "cli.py", "        if rest:", "        if False:", "warns"),
+    (
+        "foreign keys are not named",
+        "cli.py",
+        'row["foreign_keys"] = index["foreign_keys"]',
+        'row["foreign_keys"] = []',
+        "warns",
+    ),
+    ("names reach the terminal raw", "cli.py", "if c.isprintable() or", "if True or", "warns"),
+    ("saved services work", "postgres.py", 'self.env |= {"PGSERVICEFILE"', '{"PGSERVICEFILE"', "service"),
+    (
+        "Ctrl-\\ is not handled",
+        "postgres.py",
+        ", signal.SIGHUP, signal.SIGQUIT)",
+        ", signal.SIGHUP)",
+        "stops",
+    ),
+    (
+        "signals interrupt the start",
+        "postgres.py",
+        "with deferred():\n                self",
+        "if True:\n                self",
+        "starts",
+    ),
     ("SQL errors are ignored", "postgres.py", "if done.returncode:", "if False:", "mistakes"),
 ]
 

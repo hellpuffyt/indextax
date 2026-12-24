@@ -40,7 +40,7 @@ to be found.
 - The first separate check disagreed: indextax said 356 bytes, the check 265. The check had never created the
   index, so its table had aged differently. In a run of 1,500 transactions, page images were 566 bytes per
   transaction in one state and 479 in the other. With 10,000 transactions the two ways differed by 6%
-  (223 and 210). The check now drops the index at the same moment as indextax. The limit is documented.
+  (223 and 210). The check now drops the index at the same moment as indextax. The effect is in [limits.md](limits.md).
 - A planted fault showed that a test was wrong. "The server keeps running" was not noticed, because the test had
   read the process ID of the short-lived server that `initdb` starts. It now waits for the real one.
 - The first group finder put every blocking index into the group, also one whose cost its own row already showed.
@@ -51,7 +51,31 @@ to be found.
 - `PGHOST` and `PGSERVICE` in the environment would have sent `psql` to another server. All `PG*` variables are
   removed, and a test sets hostile ones.
 
-## 5. Results
+## 5. Independent review
+
+A reviewer compared commit 035d0fb with a harness of their own and agreed on every saving within 4 bytes. They
+also found these faults. The code and tests for them are written:
+
+- The report said nothing where somebody would drop an index. It now names foreign keys, says when an index that
+  stays keeps HOT updates blocked (from the counter of updates that moved to a new page), warns when page images
+  are more than half of the WAL, and ends with what it is not.
+- `DROP INDEX` leaves changed catalog pages, about 11 KB of page images that the workload paid for. With 20
+  transactions, an index that blocks every HOT update seemed to save WAL. Each copy is now vacuumed first.
+- "+/-" was only the spread between seeds. It has that name now, and none is shown for one run.
+- GIN indexes keep new entries in a list that autovacuum merges later, so half of their cost was missing. indextax
+  now merges the lists at the end of a run, inside the measurement.
+- Ctrl-\ left the server running, and a signal in the first half second could leave a directory. Signals now wait
+  until the start is done.
+- `\connect service=prod` in a setup file worked. Service and password files are now hidden.
+
+While the tests were written, limits for HOT updates were lowered after a result: from 0.9 to 0.8 in the example
+(measured 0.89) and from 0.8 to 0.7 for expression and partitioned indexes (measured 0.79). The first updates of
+a short run find some pages full. A tool that finds no group or no blocker gives 0 there.
+
+## 6. Results
+
+These are from commit 035d0fb, before the review. **They have to be repeated for the current code, which has 25
+planted faults.**
 
 macOS 27 on Apple silicon, Python 3.12, 24 December 2026. The computer was busy with other work, so the times
 say little:

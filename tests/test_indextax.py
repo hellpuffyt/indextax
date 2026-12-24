@@ -1,5 +1,6 @@
 """Every test runs the real program, which starts a real Postgres."""
 
+import contextlib
 import json
 import os
 import signal
@@ -28,7 +29,7 @@ def assert_nothing_left(process, temporary):
     assert list(Path("/tmp").glob(f"indextax-{process.pid}-*")) == []
 
 
-def run(directory, setup, workload, *options, **environment):
+def run(directory, setup, workload, *options, transactions=1500, **environment):
     """Run indextax and check that it left nothing behind."""
     (directory / "setup.sql").write_text(setup)
     (directory / "work.sql").write_text(workload)
@@ -36,7 +37,13 @@ def run(directory, setup, workload, *options, **environment):
     temporary.mkdir(exist_ok=True)
     process = subprocess.Popen(
         command(
-            "--transactions", 1500, "--runs", 2, directory / "setup.sql", directory / "work.sql", *options
+            "--transactions",
+            transactions,
+            "--runs",
+            2,
+            directory / "setup.sql",
+            directory / "work.sql",
+            *options,
         ),
         env=os.environ | {"TMPDIR": str(temporary)} | environment,
         stdout=subprocess.PIPE,
@@ -79,9 +86,10 @@ def test_a_blocker_whose_cost_is_visible_is_not_in_the_group(tmp_path):
     setup = TABLE + "create index alone on t (a); create index one on t (b); create index two on t (b, id);"
     second = tmp_path / "second.sql"
     second.write_text("\\set id random(1, 5000)\nupdate t set b = b + 1 where id = :id;")
-    work = "\\set id random(1, 5000)\nupdate t set a = a + 1 where id = :id;"
-    report, single = measure(tmp_path, setup, work, f"{second}@3")
-    assert single["alone"]["hot_without"] == pytest.approx(0.25, abs=0.05)  # weight 1 of 4
+    third = tmp_path / "third.sql"
+    third.write_text(work := "\\set id random(1, 5000)\nupdate t set a = a + 1 where id = :id;")
+    report, single = measure(tmp_path, setup, work, second, f"{third}@2")
+    assert single["alone"]["hot_without"] == pytest.approx(0.75, abs=0.05)  # weights 1 + 2 of 4
     assert [group["indexes"] for group in report["shared_hot_blockers"]] == [["one", "two"]]
 
 
@@ -98,19 +106,58 @@ def test_a_single_blocker_costs_more_than_its_own_writes(tmp_path):
     assert single["t_b_idx"]["wal_bytes"] == pytest.approx(single["t_b_idx"]["own_wal_bytes"], rel=0.25)
     assert report["shared_hot_blockers"] == []
 
-    wal = {}
+    wal, images = {}, {}
     with Cluster(find_binaries(None)) as cluster:
         for name, change in {"plain": "drop index blocker", "indexed": ""}.items():
             cluster.sql(f"create database {name}")
             cluster.sql(setup + index, name)
             cluster.replay([str(tmp_path / "work.sql")], name, 1500, seed=0)
             cluster.sql("vacuum (freeze, analyze)", name)
-            cluster.sql(change, name)
-            cluster.sql("checkpoint; select pg_stat_reset_shared('wal')", name)
+            cluster.sql(f"{change}; create extension pg_walinspect", name)
+            cluster.sql("vacuum (freeze)", name)
+            cluster.sql("checkpoint", name)
+            start = cluster.sql("select pg_current_wal_insert_lsn()", name)
+            cluster.sql("select pg_stat_reset_shared('wal')", name)
             cluster.replay([str(tmp_path / "work.sql")], name, 1500, seed=1)
             wal[name] = int(cluster.sql("select wal_bytes from pg_stat_wal", name)) / 1500
+            total = f"select sum(fpi_length) from pg_get_wal_records_info('{start}', pg_current_wal_lsn())"
+            images[name] = int(cluster.sql(total, name)) / 1500
     assert blocker["wal_bytes"] == pytest.approx(wal["indexed"] - wal["plain"], rel=0.05)
     assert report["baseline"]["wal_bytes"] == pytest.approx(wal["indexed"], rel=0.05)
+    assert blocker["page_image_bytes"] == pytest.approx(images["indexed"] - images["plain"], rel=0.1)
+
+
+def test_a_short_run_does_not_charge_an_index_for_its_own_removal(tmp_path):
+    setup = """
+    create table t (id int primary key, a int, b int);
+    insert into t select n, n, n from generate_series(1, 200) n;
+    create index blocker on t (a); create index free on t using brin (b);
+    """
+    work = "\\set id random(1, 200)\nupdate t set a = a + 1 where id = :id;"
+    _, single = measure(tmp_path, setup, work, transactions=20)
+    assert single["blocker"]["wal_bytes"] > 0
+    assert single["free"]["wal_bytes"] == pytest.approx(0, abs=20)  # was about -550 with the catalog pages
+
+
+def test_gin_index_pays_for_merging_its_pending_list(tmp_path):
+    setup = "create table t (id int, words int[]); create index words on t using gin (words);"
+    work = "\\set n random(1, 100000)\ninsert into t values (:n, array[:n, :n + 1, :n + 2, :n + 3]);"
+    _, single = measure(tmp_path, setup, work)
+    wal = {}
+    with Cluster(find_binaries(None)) as cluster:
+        for name, change in {"plain": "drop index words", "indexed": ""}.items():
+            cluster.sql(f"create database {name}")
+            cluster.sql(setup, name)
+            cluster.replay([str(tmp_path / "work.sql")], name, 1500, seed=0)
+            cluster.sql("vacuum (freeze, analyze)", name)
+            cluster.sql(change, name)
+            cluster.sql("vacuum (freeze)", name)
+            cluster.sql("checkpoint", name)
+            cluster.sql("select pg_stat_reset_shared('wal')", name)
+            cluster.replay([str(tmp_path / "work.sql")], name, 1500, seed=1)
+            cluster.sql("vacuum t", name)
+            wal[name] = int(cluster.sql("select wal_bytes from pg_stat_wal", name)) / 1500
+    assert single["words"]["wal_bytes"] == pytest.approx(wal["indexed"] - wal["plain"], rel=0.15)
 
 
 def test_kinds_of_indexes_with_a_known_answer(tmp_path):
@@ -175,19 +222,57 @@ def test_same_question_same_answer_even_with_someone_elses_connection_settings(t
     assert a["wal_bytes_max"] - a["wal_bytes_min"] < 0.05 * a["wal_bytes"]
 
 
-def test_text_report(tmp_path):
-    setup = TABLE + "create index on t (a); create index on t (b);"
-    done = run(tmp_path, setup, "insert into t select max(id) + 1, 1, 1, 'new' from t;")
+def test_a_service_name_in_a_setup_file_finds_no_server(tmp_path):
+    """The stand-in for a real database is a second temporary server."""
+    with Cluster(find_binaries(None)) as other:
+        home = tmp_path / "home"
+        home.mkdir()
+        (home / ".pg_service.conf").write_text(
+            f"[prod]\nhost={other.env['PGHOST']}\nport=5432\nuser=postgres\n"
+        )
+        done = run(tmp_path, "\\connect service=prod\n" + TABLE, "select 1;", HOME=str(home))
+        assert done.returncode == 2 and "service" in done.stderr
+        assert other.sql("select count(*) from pg_class where relname = 't'") == "0"
+
+
+def test_text_report_warns_before_somebody_drops_an_index(tmp_path):
+    setup = f"""{TABLE}
+    create table parent (id int primary key); insert into parent values (1);
+    alter table t add p int not null default 1 constraint t_parent references parent, add unique (a, id);
+    create index t_p on t (p); create index t_b on t (b); create index "evil\x1b[31m\nname" on t (a);
+    """
+    done = run(tmp_path, setup, "\\set id random(1, 5000)\nupdate t set a = a + 1 where b = :id;")
     assert done.returncode == 0, done.stderr
-    assert "1,500 transactions, 2 runs each" in done.stdout
-    assert "all 2 of them" in done.stdout and "t_pkey: primary key" in done.stdout
-    assert "\x1b" not in done.stdout
+    lines = done.stdout.split("\n")
+    rows = {line.split()[0]: line.split()[-1] for line in lines if " -> " in line}
+    assert rows == {"t_p": "no", "t_b": "yes", r'"evil\x1b[31m\nname"': "no"}
+    assert "seed spread" in done.stdout and "read here" in done.stdout
+    assert "! t_p supports foreign key t_parent. Without it, a delete in parent may" in done.stdout
+    [blocked] = [line for line in lines if "stay blocked whatever you remove" in line]
+    assert blocked.endswith("t_a_id_key, t_pkey.")
+    assert "all 3 of them" in done.stdout and "  t_pkey: primary key" in lines
+    assert "not advice to drop an index" in done.stdout and "pg_stat_user_indexes" in done.stdout
+    assert "\x1b" not in done.stdout + done.stderr
+
+
+def test_closed_pipe_and_a_single_run(tmp_path):
+    (tmp_path / "setup.sql").write_text(TABLE + "create index on t (a);")
+    (tmp_path / "work.sql").write_text("insert into t select max(id) + 1, 1, 1, 'new' from t;")
+    start = command("--transactions", 50, "--runs", 1, tmp_path / "setup.sql", tmp_path / "work.sql")
+    done = subprocess.run(start, capture_output=True, text=True)
+    [row] = [line for line in done.stdout.split("\n") if line.startswith("t_a_idx")]
+    assert row.split()[4] == "-"  # one run has no spread
+    process = subprocess.Popen(start, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    process.stdout.close()
+    err = process.stderr.read()
+    assert process.wait() == 1 and "BrokenPipe" not in err
 
 
 @pytest.mark.parametrize(
     ("setup", "work", "message"),
     [
         ("insert into nope values (1);", "select 1;", 'relation "nope" does not exist'),
+        ("\\connect postgres\n" + TABLE, "select 1;", "created no table"),
         (TABLE, "update t set nope = 1;", 'column "nope" of relation "t" does not exist'),
         (TABLE, "update t set a = 1 where id = -1;", "changed no rows"),
     ],
@@ -203,25 +288,58 @@ def test_missing_server(tmp_path):
     assert done.returncode == 2 and "--pg-bin" in done.stderr
 
 
-@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
-def test_stopping_it_stops_the_server(tmp_path, number):
-    process = subprocess.Popen(
+def start_endless(directory):
+    signal.signal(signal.SIGINT, signal.default_int_handler)  # a background job of a shell ignores it
+    return subprocess.Popen(
         command(EXAMPLES / "orders.sql", EXAMPLES / "touch.sql", "--transactions", 10_000_000),
-        env=os.environ | {"TMPDIR": str(tmp_path)},
+        env=os.environ | {"TMPDIR": str(directory)},
         stderr=subprocess.PIPE,
     )
+
+
+def wait_for(process, condition):
     deadline = time.monotonic() + 60
-    # initdb has a short-lived server with such a file too, but only the real one becomes ready.
-    while not (
-        found := [f for f in tmp_path.glob("indextax-*/pg/postmaster.pid") if "ready" in f.read_text()]
-    ):
+    while not (found := condition()):
         assert time.monotonic() < deadline and process.poll() is None
-        time.sleep(0.05)
-    server = int(found[0].read_text().split()[0])
-    time.sleep(3)  # into the replay
-    process.send_signal(number)
-    process.communicate(timeout=30)
-    assert process.returncode == 128 + number
-    assert_nothing_left(process, tmp_path)
-    with pytest.raises(ProcessLookupError):
-        os.kill(server, 0)
+        time.sleep(0.01)
+    return found
+
+
+@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT])
+def test_stopping_it_stops_the_server(tmp_path, number):
+    process = start_endless(tmp_path)
+    server = None
+    try:
+        # initdb has a short-lived server with such a file too, but only the real one becomes ready.
+        [file, *_] = wait_for(
+            process,
+            lambda: [f for f in tmp_path.glob("indextax-*/pg/postmaster.pid") if "ready" in f.read_text()],
+        )
+        server = int(file.read_text().split()[0])
+        time.sleep(3)  # into the replay
+        process.send_signal(number)
+        process.communicate(timeout=30)
+        assert process.returncode == 128 + number
+        assert_nothing_left(process, tmp_path)
+        with pytest.raises(ProcessLookupError):
+            os.kill(server, 0)
+    finally:
+        process.kill()
+        if server:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(server, signal.SIGQUIT)
+
+
+@pytest.mark.parametrize("delay", [0, 0.05, 0.1, 0.2, 0.4, 0.8])
+def test_stopping_it_while_the_server_starts(tmp_path, delay):
+    process = start_endless(tmp_path)
+    try:
+        wait_for(process, lambda: list(tmp_path.glob("indextax-*")))
+        time.sleep(delay)
+        process.send_signal(signal.SIGTERM)
+        process.communicate(timeout=30)
+        assert process.returncode == 128 + signal.SIGTERM
+        time.sleep(0.5)  # a surviving initdb would write again
+        assert_nothing_left(process, tmp_path)
+    finally:
+        process.kill()
