@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "indextax"
+description = "Measures what each Postgres index costs your writes, by removing it and replaying them"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Hellpuff" }]
+keywords = ["postgres", "postgresql", "indexes", "hot-updates", "wal", "write-amplification", "benchmark"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Topic :: Database",
+  "Topic :: System :: Benchmark",
+]
+dependencies = []
+dynamic = ["version"]
+
+[project.optional-dependencies]
+dev = ["mypy==1.19.1", "pytest==9.0.3", "ruff==0.14.10"]
+
+[project.scripts]
+indextax = "indextax.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "indextax.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S"]
+"src/*" = ["S603", "S608"]
+"tools/*" = ["S"]
+
+[tool.mypy]
+strict = true
+files = ["src/indextax"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

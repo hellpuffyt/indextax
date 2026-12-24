@@ -1,0 +1,29 @@
+name: Wrong or missing result
+description: indextax reported a wrong cost, missed a group of indexes, or failed
+labels: [bug]
+body:
+  - type: textarea
+    id: files
+    attributes:
+      label: Setup and workload files
+      description: The smallest ones that show the problem. No real customer data.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output of indextax --json
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect, and how do you know?
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system and Postgres version
+    validations:
+      required: true
