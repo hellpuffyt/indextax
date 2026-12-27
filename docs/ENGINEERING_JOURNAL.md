@@ -54,7 +54,7 @@ to be found.
 ## 5. Independent review
 
 A reviewer compared commit 035d0fb with a harness of their own and agreed on every saving within 4 bytes. They
-also found these faults. They are fixed. Tests cover all but the page image warning:
+also found these faults. They are fixed and covered by tests:
 
 - The report said nothing where somebody would drop an index. It now names foreign keys, says when an index that
   stays keeps HOT updates blocked (from the counter of updates that moved to a new page), warns when page images

@@ -253,6 +253,7 @@ def test_text_report_warns_before_somebody_drops_an_index(tmp_path):
         "stay blocked whatever you remove, by an index that enforces something: t_a_id_key, t_pkey."
         in warnings
     )
+    assert "! Page images are " in warnings  # a short run after a checkpoint
     assert "all 3 of them" in done.stdout and "  t_pkey: primary key" in lines
     assert "not advice to drop an index" in done.stdout and "pg_stat_user_indexes" in done.stdout
     assert "\x1b" not in done.stdout + done.stderr
