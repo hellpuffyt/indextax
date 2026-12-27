@@ -54,7 +54,7 @@ to be found.
 ## 5. Independent review
 
 A reviewer compared commit 035d0fb with a harness of their own and agreed on every saving within 4 bytes. They
-also found these faults. The code and tests for them are written:
+also found these faults. They are fixed. Tests cover all but the page image warning:
 
 - The report said nothing where somebody would drop an index. It now names foreign keys, says when an index that
   stays keeps HOT updates blocked (from the counter of updates that moved to a new page), warns when page images
@@ -72,28 +72,36 @@ While the tests were written, limits for HOT updates were lowered after a result
 (measured 0.89) and from 0.8 to 0.7 for expression and partitioned indexes (measured 0.79). The first updates of
 a short run find some pages full. A tool that finds no group or no blocker gives 0 there.
 
-## 6. Results
+## 6. Results after the review
 
-These are from commit 035d0fb, before the review. **They have to be repeated for the current code, which has 25
-planted faults.**
-
-macOS 27 on Apple silicon, Python 3.12, 24 December 2026. The computer was busy with other work, so the times
-say little:
+26 tests on each of these. macOS 27 on Apple silicon, Python 3.12, 25 December 2026, in five parts:
 
 ```text
-PostgreSQL 18.6    13 passed in 99.29s
-PostgreSQL 17.11   13 passed in 81.12s
+PostgreSQL 18.6    26 passed
+PostgreSQL 17.11   26 passed
 ```
 
-Linux 6.8 on arm64, containers, ordinary user, Python 3.12:
+A fresh clone on macOS, installed as the README says, PostgreSQL 18.6, 27 December 2026, in three parts:
 
 ```text
-PostgreSQL 18.7, Debian 13        13 passed in 87.48s
-PostgreSQL 16.15, Alpine 3.24     13 passed in 65.85s
+Python 3.15.3      26 passed
+Python 3.10.21     26 passed
 ```
 
-`python tools/faults.py`, all 14 noticed. Faults 2 and 6 make indextax itself stop with an error. The others
-give a wrong result or leave something behind, and a test notices that:
+Linux 6.8 on arm64, containers, ordinary user, 27 December 2026, in three parts:
+
+```text
+PostgreSQL 18, Debian 13, Python 3.12       26 passed
+PostgreSQL 17, Alpine, Python 3.13          26 passed
+PostgreSQL 16, Alpine, Python 3.13          26 passed
+```
+
+In the first try on Debian, the four tests that stop indextax failed: the server seemed to be alive. It was a
+zombie. Python was process 1 in that container, and nothing there collects the status of processes whose parent is
+gone. With `docker run --init` the server is gone at once.
+
+`python tools/faults.py`, PostgreSQL 18.6, all 25 noticed. Faults 2, 6, 8 and 9 make indextax itself stop with an
+error. The others give a wrong result or leave something behind, and a test notices that:
 
 ```text
  1 caught  an index is never removed
@@ -109,7 +117,21 @@ give a wrong result or leave something behind, and a test notices that:
 11 caught  the data stays on disk
 12 caught  the socket directory stays
 13 caught  visible blockers join the group
-14 caught  SQL errors are ignored
+14 caught  removing an index is charged to it
+15 caught  GIN pending lists stay
+16 caught  small groups are missed
+17 caught  page images are wrong
+18 caught  every index is read
+19 caught  kept blockers are not named
+20 caught  foreign keys are not named
+21 caught  names reach the terminal raw
+22 caught  saved services work
+23 caught  Ctrl-\ is not handled
+24 caught  signals interrupt the start
+25 caught  SQL errors are ignored
 ```
 
-Test coverage was not measured. The workflow in `.github/workflows` has not run yet.
+Fault 14 removes the extra vacuum. In a run of 20 transactions, an index that blocks every HOT update then seems to
+save 698 bytes per transaction. Fault 15 removes the merge, and a GIN index then shows 215 bytes instead of 710.
+
+Test coverage was not measured. Linux on x86-64 was not tried here.

@@ -4,7 +4,7 @@ Every Postgres index slows down writes, and its real cost can hide behind anothe
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/orders-dark.png">
-  <img src="docs/images/orders-light.png" width="805" alt="indextax orders.sql touch.sql prints a table. Removing orders_customer_updated saves 215 bytes of WAL per transaction, orders_customer 123, orders_status 110 and orders_updated 66, all with 0% HOT updates. Removing orders_customer_updated and orders_updated together saves 678 bytes, 44%, and HOT updates go from 0% to 100%. One at a time those two save only 281 bytes in total.">
+  <img src="docs/images/orders-light.png" width="805" alt="indextax orders.sql touch.sql prints a table. Removing orders_customer_updated saves 216 bytes of WAL per transaction, orders_customer 124, orders_status 111 and orders_updated 67, all with 0% HOT updates. Removing orders_customer_updated and orders_updated together saves 679 bytes, 44%, and HOT updates go from 0% to 100%. One at a time those two save only 283 bytes in total. The report warns that page images are 64% of the WAL, and that it is not advice to drop an index.">
 </picture>
 
 Replays your write workload on a scratch database once per index, with that index removed, and reports
@@ -56,7 +56,7 @@ of the two indexes changed to BRIN, the whole cost sits on the other:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/brin-dark.png">
-  <img src="docs/images/brin-light.png" width="745" alt="After sed changes orders_updated to a BRIN index, indextax brin.sql touch.sql shows that removing orders_customer_updated alone saves 611 bytes per transaction, 39%, and HOT updates go from 0% to 100%.">
+  <img src="docs/images/brin-light.png" width="796" alt="After sed changes orders_updated to a BRIN index, indextax brin.sql touch.sql shows that removing orders_customer_updated alone saves 612 bytes per transaction, 39%, and HOT updates go from 0% to 100%.">
 </picture>
 
 | Column | Meaning |

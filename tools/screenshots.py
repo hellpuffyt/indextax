@@ -101,7 +101,7 @@ def main():
         for theme in THEMES:
             draw(lines, IMAGES / f"{name}-{theme}.png", theme)
     table = shots["orders"][4:12]
-    draw(table, IMAGES / "social-preview.png", "dark", scale=1.65, size=(1280, 640))
+    draw(table, IMAGES / "social-preview.png", "dark", scale=1.55, size=(1280, 640))
 
 
 if __name__ == "__main__":

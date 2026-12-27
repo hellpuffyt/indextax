@@ -6,7 +6,7 @@
 - **Access pattern.** `random(1, 50000)` spreads the writes evenly. If your writes hit a few hot rows, use
   `random_zipfian` or `random_exponential` in the pgbench script.
 - **Transactions.** The example has 10,000 transactions on 50,000 rows. With 2,000 instead, on Postgres 17, page
-  images were 4,778 of 5,330 bytes per transaction. With 10,000 on Postgres 18 they were 992 of 1,557.
+  images were 4,775 of 5,327 bytes per transaction. With 10,000 on Postgres 18 they were 992 of 1,557.
 - **History of the table.** The same index can show another cost if the table was filled and updated in another way
   before. A separate review measured one blocking index as 332, 375, 407 and 395 bytes per transaction,
   depending only on that. indextax runs your workload once before it measures. Compare the order of your indexes,
