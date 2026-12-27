@@ -134,4 +134,8 @@ error. The others give a wrong result or leave something behind, and a test noti
 Fault 14 removes the extra vacuum. In a run of 20 transactions, an index that blocks every HOT update then seems to
 save 698 bytes per transaction. Fault 15 removes the merge, and a GIN index then shows 215 bytes instead of 710.
 
-Test coverage was not measured. Linux on x86-64 was not tried here.
+The first run on GitHub, on x86-64 Linux, passed all tests but missed fault 24: the test sends its signals after fixed
+delays, and none of them fell into the start on that machine. A 27th test now sends the signal during the start. The
+program did not change.
+
+Test coverage was not measured.

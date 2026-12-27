@@ -334,6 +334,24 @@ def test_stopping_it_stops_the_server(tmp_path, number):
                 os.kill(server, signal.SIGQUIT)
 
 
+def test_a_signal_waits_until_the_server_starts():
+    """The next test hits the start by chance only, on a machine of another speed."""
+    finished = []
+
+    class Interrupted(Cluster):
+        def start(self):
+            signal.raise_signal(signal.SIGTERM)
+            finished.append(True)
+
+    before = signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    try:
+        with pytest.raises(SystemExit):
+            Interrupted(Path()).__enter__()
+    finally:
+        signal.signal(signal.SIGTERM, before)
+    assert finished == [True]
+
+
 @pytest.mark.parametrize("delay", [0, 0.05, 0.1, 0.2, 0.4, 0.8])
 def test_stopping_it_while_the_server_starts(tmp_path, delay):
     process = start_endless(tmp_path)
