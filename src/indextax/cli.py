@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import sys
+import textwrap
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -293,7 +294,10 @@ def render(report: Row, paint: Callable[[str, str], str]) -> str:
             f"Page images are {images:.0%} of the WAL. That share depends on --transactions: use about as "
             "many as your server has between two checkpoints."
         )
-    lines += ["", *(paint(f"! {text}", "33;1") for text in warnings)]
+    lines.append("")
+    for text in warnings:
+        wrapped = textwrap.wrap(f"! {text}", 88, subsequent_indent="  ", break_long_words=False)
+        lines += [paint(line, "33;1") for line in wrapped]
     lines += [
         'This is not advice to drop an index. "read here" is only about the workload you gave.',
         "First check idx_scan in pg_stat_user_indexes on every server, replicas too.",

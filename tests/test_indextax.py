@@ -247,9 +247,12 @@ def test_text_report_warns_before_somebody_drops_an_index(tmp_path):
     rows = {line.split()[0]: line.split()[-1] for line in lines if " -> " in line}
     assert rows == {"t_p": "no", "t_b": "yes", r'"evil\x1b[31m\nname"': "no"}
     assert "seed spread" in done.stdout and "read here" in done.stdout
-    assert "! t_p supports foreign key t_parent. Without it, a delete in parent may" in done.stdout
-    [blocked] = [line for line in lines if "stay blocked whatever you remove" in line]
-    assert blocked.endswith("t_a_id_key, t_pkey.")
+    warnings = " ".join(done.stdout.split())  # they are wrapped
+    assert "! t_p supports foreign key t_parent. Without it, a delete in parent may" in warnings
+    assert (
+        "stay blocked whatever you remove, by an index that enforces something: t_a_id_key, t_pkey."
+        in warnings
+    )
     assert "all 3 of them" in done.stdout and "  t_pkey: primary key" in lines
     assert "not advice to drop an index" in done.stdout and "pg_stat_user_indexes" in done.stdout
     assert "\x1b" not in done.stdout + done.stderr

@@ -2,7 +2,7 @@
 
 python tools/faults.py [NUMBER]
 
-The fault "the socket directory stays" leaves empty directories in /tmp.
+Faults 12 and 24 leave an empty directory in /tmp.
 """
 
 import os
